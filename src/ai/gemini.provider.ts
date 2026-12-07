@@ -7,66 +7,124 @@ import {
   SolutionEvaluationOutput,
 } from "./ai.interface";
 
-export class GeminiAIProvider implements IAIService {
-  private apiKey: string | undefined;
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+const GEMINI_TIMEOUT_MS = 15000;
 
-  constructor() {
-    this.apiKey = process.env.GEMINI_API_KEY;
+const VALID_VERDICTS = ["EXCELLENT", "RECOMMENDED", "NEEDS_REVISION", "HIGH_RISK"] as const;
+
+function clampScore(value: unknown, fallback = 50): number {
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.round(Math.min(100, Math.max(0, num)));
+}
+
+function toStringArray(value: unknown, fallback: string[] = []): string[] {
+  if (!Array.isArray(value)) return fallback;
+  return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+}
+
+export class GeminiAIProvider implements IAIService {
+  private getApiKey(): string | undefined {
+    const key = process.env.GEMINI_API_KEY?.trim();
+    if (!key || key === "your_gemini_api_key_here" || key === "your_google_gemini_api_key_here") {
+      return undefined;
+    }
+    return key;
+  }
+
+  private getModel(): string {
+    return process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+  }
+
+  private async callGeminiJson<T>(prompt: string): Promise<T | null> {
+    const apiKey = this.getApiKey();
+    if (!apiKey) {
+      return null;
+    }
+
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${this.getModel()}:generateContent`;
+
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            temperature: 0.3,
+          },
+        }),
+        signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+      });
+
+      if (!response.ok) {
+        console.warn(`Gemini API HTTP ${response.status}; falling back to local AI engine.`);
+        return null;
+      }
+
+      const json = await response.json();
+      const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (typeof rawText !== "string" || !rawText.trim()) {
+        return null;
+      }
+
+      const cleanJson = rawText.replace(/```json/gi, "").replace(/```/g, "").trim();
+      return JSON.parse(cleanJson) as T;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unknown error";
+      console.warn(`Gemini API call failed (${message}); falling back to local AI engine.`);
+      return null;
+    }
   }
 
   async generateChallenge(input: ProblemAnalysisInput): Promise<GeneratedChallengeOutput> {
-    // If Gemini API Key is available and valid, call Gemini API
-    if (this.apiKey && this.apiKey !== "your_gemini_api_key_here") {
-      try {
-        const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${this.apiKey}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [
-                {
-                  parts: [
-                    {
-                      text: `Siz YechimUZ platformasining senior AI Challenge Architectisiz. Quyidagi muammoni tahlil qilib JSON formatda javob bering.
-                      Muammo nomi: "${input.title}"
-                      Muammo tavsifi: "${input.rawDescription}"
-                      Hudud: "${input.region || "Farg'ona"}"
+    const prompt = `Siz YechimUZ platformasining senior AI Challenge Architectisiz. Quyidagi muammoni tahlil qilib FAQAT JSON formatida javob bering (o'zbek tilida).
+Muammo nomi: "${input.title}"
+Muammo tavsifi: "${input.rawDescription}"
+Hudud: "${input.region || "Farg'ona"}"
 
-                      JSON formati strictly:
-                      {
-                        "structuredTitle": "...",
-                        "formattedObjective": "...",
-                        "categorySlug": "agriculture-water | ecology-waste | industry-engineering | it-ai | energy-greentech | education-social",
-                        "suggestedSkills": ["Skill1", "Skill2"],
-                        "targetKPIs": [{"name": "...", "target": "..."}],
-                        "challengeFormat": "INNOVATION | AGRO_TECH | ECO_SOLUTIONS | SOFTWARE",
-                        "missingFields": [],
-                        "generatedQuestions": ["Q1", "Q2"]
-                      }`,
-                    },
-                  ],
-                },
-              ],
-            }),
-          }
-        );
+JSON formati strictly:
+{
+  "structuredTitle": "...",
+  "formattedObjective": "...",
+  "categorySlug": "agriculture-water | ecology-waste | industry-engineering | it-ai | energy-greentech | education-social",
+  "suggestedSkills": ["Skill1", "Skill2"],
+  "targetKPIs": [{"name": "...", "target": "..."}],
+  "challengeFormat": "INNOVATION | AGRO_TECH | ECO_SOLUTIONS | SOFTWARE",
+  "missingFields": [],
+  "generatedQuestions": ["Q1", "Q2"]
+}`;
 
-        if (response.ok) {
-          const json = await response.json();
-          const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (rawText) {
-            const cleanJson = rawText.replace(/```json/g, "").replace(/```/g, "").trim();
-            const parsed = JSON.parse(cleanJson);
-            return parsed;
-          }
-        }
-      } catch (err) {
-        console.warn("Gemini API call fallback to Uzbek NLP Engine:", err);
-      }
+    const parsed = await this.callGeminiJson<Partial<GeneratedChallengeOutput>>(prompt);
+    if (parsed && typeof parsed.structuredTitle === "string" && typeof parsed.formattedObjective === "string") {
+      const fallback = this.fallbackUzbekNLP(input);
+      const validKPIs = Array.isArray(parsed.targetKPIs)
+        ? parsed.targetKPIs.filter(
+            (k): k is { name: string; target: string } =>
+              Boolean(k && typeof k.name === "string" && typeof k.target === "string")
+          )
+        : [];
+
+      return {
+        structuredTitle: parsed.structuredTitle.trim() || fallback.structuredTitle,
+        formattedObjective: parsed.formattedObjective.trim() || fallback.formattedObjective,
+        categorySlug: typeof parsed.categorySlug === "string" && parsed.categorySlug.trim()
+          ? parsed.categorySlug.trim()
+          : fallback.categorySlug,
+        suggestedSkills: toStringArray(parsed.suggestedSkills, fallback.suggestedSkills),
+        targetKPIs: validKPIs.length > 0 ? validKPIs : fallback.targetKPIs,
+        challengeFormat: typeof parsed.challengeFormat === "string" && parsed.challengeFormat.trim()
+          ? parsed.challengeFormat.trim()
+          : fallback.challengeFormat,
+        missingFields: toStringArray(parsed.missingFields, []),
+        generatedQuestions: toStringArray(parsed.generatedQuestions, fallback.generatedQuestions),
+      };
     }
 
-    // Smart Uzbek Rule-based NLP Parser Fallback
     return this.fallbackUzbekNLP(input);
   }
 
@@ -111,40 +169,155 @@ export class GeminiAIProvider implements IAIService {
   }
 
   async matchSolvers(
-    challenge: { structuredTitle: string; suggestedSkills: string[]; region: string },
-    solvers: Array<{ id: string; name: string; skills: string[]; region: string; bio?: string }>
+    challenge: {
+      structuredTitle: string;
+      suggestedSkills: string[];
+      region: string;
+      formattedObjective?: string;
+      problemDescription?: string;
+    },
+    solvers: Array<{
+      id: string;
+      name: string;
+      skills: string[];
+      region: string;
+      bio?: string;
+      occupation?: string;
+      experienceYears?: number;
+      ratingAvg?: number;
+      solvedCount?: number;
+    }>
   ): Promise<SolverMatchResult[]> {
+    if (solvers.length === 0) return [];
+
+    const prompt = `Siz YechimUZ platformasining AI Matching Engine mutaxassisisiz.
+Quyidagi Challenge va mutaxassislar (Solver) ro'yxatini tahlil qilib, har bir mutaxassisning muammoga mosligini 0 dan 100 gacha baholang va o'zbek tilida aniq sabablar keltiring.
+
+CHALLENGE:
+Sarlavha: "${challenge.structuredTitle}"
+Maqsad: "${challenge.formattedObjective || ""}"
+Muammo tavsifi: "${challenge.problemDescription || ""}"
+Kerakli ko'nikmalar: ${challenge.suggestedSkills.join(", ")}
+Hudud: "${challenge.region}"
+
+MUTAXASSISLAR:
+${JSON.stringify(
+  solvers.map((s) => ({
+    id: s.id,
+    name: s.name,
+    occupation: s.occupation || "Mutaxassis",
+    experienceYears: s.experienceYears || 0,
+    ratingAvg: s.ratingAvg ?? 5.0,
+    solvedCount: s.solvedCount || 0,
+    skills: s.skills,
+    region: s.region,
+    bio: s.bio || "",
+  }))
+)}
+
+FAQAT quyidagi JSON formatida qaytaring:
+{
+  "matches": [
+    {
+      "solverId": "...",
+      "matchScore": 88,
+      "matchReasons": ["Sabab 1", "Sabab 2"]
+    }
+  ]
+}`;
+
+    const parsed = await this.callGeminiJson<{ matches?: Array<Partial<SolverMatchResult>> }>(prompt);
+    const fallbackResults = this.fallbackMatchSolvers(challenge, solvers);
+
+    if (parsed && Array.isArray(parsed.matches) && parsed.matches.length > 0) {
+      const fallbackMap = new Map(fallbackResults.map((r) => [r.solverId, r]));
+      const aiMap = new Map<string, SolverMatchResult>();
+
+      for (const item of parsed.matches) {
+        if (typeof item.solverId !== "string") continue;
+        const base = fallbackMap.get(item.solverId);
+        if (!base) continue;
+
+        const reasons = toStringArray(item.matchReasons, base.matchReasons);
+        aiMap.set(item.solverId, {
+          solverId: base.solverId,
+          solverName: base.solverName,
+          matchScore: clampScore(item.matchScore, base.matchScore),
+          matchReasons: reasons.length > 0 ? reasons : base.matchReasons,
+        });
+      }
+
+      if (aiMap.size > 0) {
+        const merged = solvers.map((s) => aiMap.get(s.id) || fallbackMap.get(s.id)!);
+        return merged.sort((a, b) => b.matchScore - a.matchScore);
+      }
+    }
+
+    return fallbackResults;
+  }
+
+  private fallbackMatchSolvers(
+    challenge: {
+      structuredTitle: string;
+      suggestedSkills: string[];
+      region: string;
+      formattedObjective?: string;
+      problemDescription?: string;
+    },
+    solvers: Array<{
+      id: string;
+      name: string;
+      skills: string[];
+      region: string;
+      bio?: string;
+      occupation?: string;
+      experienceYears?: number;
+      ratingAvg?: number;
+      solvedCount?: number;
+    }>
+  ): SolverMatchResult[] {
     const results: SolverMatchResult[] = [];
+    const challengeContext = `${challenge.structuredTitle} ${challenge.formattedObjective || ""} ${challenge.problemDescription || ""}`.toLowerCase();
 
     for (const solver of solvers) {
-      let score = 50; // Base score
+      let score = 40;
       const reasons: string[] = [];
 
-      // Check skill matches
       const matchingSkills = solver.skills.filter((skill) =>
-        challenge.suggestedSkills.some((cs) => cs.toLowerCase() === skill.toLowerCase())
+        challenge.suggestedSkills.some((cs) => cs.toLowerCase() === skill.toLowerCase()) ||
+        challengeContext.includes(skill.toLowerCase())
       );
 
       if (matchingSkills.length > 0) {
-        score += matchingSkills.length * 15;
+        score += Math.min(matchingSkills.length * 14, 32);
         reasons.push(`Ko'nikmalar mosligi: ${matchingSkills.join(", ")}`);
       }
 
-      // Check region match
+      if ((solver.experienceYears || 0) >= 3) {
+        score += 10;
+        reasons.push(`Amaliy tajriba: ${solver.experienceYears} yil`);
+      }
+
+      if ((solver.solvedCount || 0) > 0) {
+        score += Math.min((solver.solvedCount || 0) * 3, 10);
+        reasons.push(`Muvaffaqiyatli yechilgan loyihalar: ${solver.solvedCount} ta`);
+      }
+
+      if ((solver.ratingAvg ?? 5.0) >= 4.5) {
+        score += 5;
+      }
+
       if (solver.region === challenge.region) {
-        score += 15;
+        score += 10;
         reasons.push(`Hududiy moslik (${challenge.region} viloyati)`);
       } else {
         reasons.push("Masofaviy ish (Remote) imkoniyati");
       }
 
-      // Cap max score at 98%
-      const finalScore = Math.min(score, 98);
-
       results.push({
         solverId: solver.id,
         solverName: solver.name,
-        matchScore: finalScore,
+        matchScore: clampScore(score, 50),
         matchReasons: reasons,
       });
     }
@@ -153,20 +326,8 @@ export class GeminiAIProvider implements IAIService {
   }
 
   async evaluateSolution(input: SolutionEvaluationInput): Promise<SolutionEvaluationOutput> {
-    if (this.apiKey && this.apiKey !== "your_gemini_api_key_here") {
-      try {
-        const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${this.apiKey}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [
-                {
-                  parts: [
-                    {
-                      text: `Siz YechimUZ platformasining yetakchi Texnik Eksperti va Innovatsiyalar Auditorisiz.
-Quyidagi muammo va unga yuborilgan yechim taklifini to'liq tekshirib chiqing, baholang va amaliy tavsiyalar bering.
+    const prompt = `Siz YechimUZ platformasining yetakchi Texnik Eksperti va Innovatsiyalar Auditorisiz.
+Quyidagi muammo va unga yuborilgan yechim taklifini to'liq tekshirib chiqing, baholang va amaliy tavsiyalar bering. (Eslatma: yakuniy qarorni ekspert qabul qiladi.)
 
 MUAMMO:
 Sarlavha: "${input.problemTitle}"
@@ -200,38 +361,41 @@ Javobni FAQAT quyidagi JSON formatida qaytaring:
   "recommendations": ["...", "..."],
   "pilotReadiness": "Pilot sinoviga 90% tayyor...",
   "nextSteps": ["...", "..."]
-}`,
-                    },
-                  ],
-                },
-              ],
-            }),
-          }
-        );
+}`;
 
-        if (response.ok) {
-          const json = await response.json();
-          const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (rawText) {
-            const cleanJson = rawText.replace(/```json/g, "").replace(/```/g, "").trim();
-            const parsed = JSON.parse(cleanJson);
-            return parsed;
-          }
-        }
-      } catch (err) {
-        console.warn("Gemini API solution evaluation fallback to Uzbek AI Engine:", err);
-      }
+    const parsed = await this.callGeminiJson<Partial<SolutionEvaluationOutput>>(prompt);
+    if (parsed && typeof parsed.summary === "string" && parsed.summary.trim()) {
+      const fallback = this.fallbackSolutionEvaluation(input);
+      const verdict = VALID_VERDICTS.includes(parsed.verdict as any)
+        ? (parsed.verdict as SolutionEvaluationOutput["verdict"])
+        : fallback.verdict;
+
+      return {
+        overallScore: clampScore(parsed.overallScore, fallback.overallScore),
+        feasibilityScore: clampScore(parsed.feasibilityScore, fallback.feasibilityScore),
+        innovationScore: clampScore(parsed.innovationScore, fallback.innovationScore),
+        costEfficiencyScore: clampScore(parsed.costEfficiencyScore, fallback.costEfficiencyScore),
+        verdict,
+        verdictText: typeof parsed.verdictText === "string" && parsed.verdictText.trim()
+          ? parsed.verdictText.trim()
+          : fallback.verdictText,
+        summary: parsed.summary.trim(),
+        strengths: toStringArray(parsed.strengths, fallback.strengths),
+        weaknesses: toStringArray(parsed.weaknesses, fallback.weaknesses),
+        recommendations: toStringArray(parsed.recommendations, fallback.recommendations),
+        pilotReadiness: typeof parsed.pilotReadiness === "string" && parsed.pilotReadiness.trim()
+          ? parsed.pilotReadiness.trim()
+          : fallback.pilotReadiness,
+        nextSteps: toStringArray(parsed.nextSteps, fallback.nextSteps),
+      };
     }
 
-    // Intelligent Uzbek AI Evaluation Engine Fallback
     return this.fallbackSolutionEvaluation(input);
   }
 
   private fallbackSolutionEvaluation(input: SolutionEvaluationInput): SolutionEvaluationOutput {
     const techText = (input.technicalApproach + " " + input.solutionDescription).toLowerCase();
-    const probText = (input.problemTitle + " " + input.problemDescription).toLowerCase();
 
-    // 1. Feasibility analysis (0-100)
     let feasibilityScore = 70;
     const strengths: string[] = [];
     const weaknesses: string[] = [];
@@ -264,7 +428,6 @@ Javobni FAQAT quyidagi JSON formatida qaytaring:
       recommendations.push("Amaliyot jarayonidagi zaxira reja (Fallback plan) va ehtiyot qismlar ta'minotini aniqlashtiring");
     }
 
-    // 2. Cost Efficiency (0-100)
     let costScore = 80;
     if (input.problemBudget && input.problemBudget > 0) {
       const ratio = input.estimatedCost / input.problemBudget;
@@ -284,7 +447,6 @@ Javobni FAQAT quyidagi JSON formatida qaytaring:
       strengths.push("O'rtacha bozor narxlariga mos keluvchi maqbul xarajatlar smetasi");
     }
 
-    // 3. Timeline check
     if (input.estimatedDays >= 14 && input.estimatedDays <= 90) {
       strengths.push(`Amalga oshirish muddati (${input.estimatedDays} kun) MVP va pilot sinovi uchun juda optimal`);
     } else if (input.estimatedDays < 14) {
@@ -294,16 +456,12 @@ Javobni FAQAT quyidagi JSON formatida qaytaring:
       weaknesses.push(`Loyiha muddati (${input.estimatedDays} kun) uzoq muddatli`);
     }
 
-    // 4. Innovation score
     let innovationScore = 75;
     if (techText.includes("ai") || techText.includes("sun'iy intellekt") || techText.includes("iot") || techText.includes("avtomat")) {
       innovationScore = 90;
       strengths.push("Innovatsion intellektual va avtomatlashtirilgan mexanizmlar jalb qilingan");
-    } else {
-      innovationScore = 75;
     }
 
-    // 5. Solver qualification
     if (input.solverSkills && input.solverSkills.length > 0) {
       strengths.push(`Yechimchining ko'nikmalari loyihaga mos: ${input.solverSkills.slice(0, 3).join(", ")}`);
     }

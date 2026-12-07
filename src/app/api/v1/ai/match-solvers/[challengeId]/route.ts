@@ -80,6 +80,10 @@ export async function GET(
         skills,
         region: u.profile?.region || "Farg'ona",
         bio: u.profile?.bio || undefined,
+        occupation: u.profile?.occupation || undefined,
+        experienceYears: u.profile?.experienceYears || 0,
+        ratingAvg: u.profile?.ratingAvg || 5.0,
+        solvedCount: u.profile?.solvedCount || 0,
         profile: {
           id: u.profile?.id,
           firstName: u.profile?.firstName || "",
@@ -107,6 +111,8 @@ export async function GET(
     const matches = await aiService.matchSolvers(
       {
         structuredTitle: challenge.structuredTitle,
+        formattedObjective: challenge.formattedObjective,
+        problemDescription: challenge.problem.rawDescription,
         suggestedSkills: JSON.parse(challenge.suggestedSkills),
         region: challenge.problem.region,
       },

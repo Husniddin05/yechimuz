@@ -1,6 +1,6 @@
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 
 function getJwtSecret(): string {
   const secret = process.env.JWT_SECRET;
@@ -58,7 +58,15 @@ export function verifyToken(token: string): JWTPayload | null {
 export function getAuthTokenFromCookies(): string | null {
   try {
     const cookieStore = cookies();
-    return cookieStore.get("yechimuz_token")?.value || null;
+    const cookieToken = cookieStore.get("yechimuz_token")?.value;
+    if (cookieToken) return cookieToken;
+
+    const authHeader = headers().get("authorization");
+    if (authHeader && authHeader.startsWith("Bearer ")) {
+      return authHeader.slice(7).trim() || null;
+    }
+
+    return null;
   } catch {
     return null;
   }

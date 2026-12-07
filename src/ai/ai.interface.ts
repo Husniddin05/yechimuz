@@ -60,8 +60,24 @@ export interface SolutionEvaluationOutput {
 export interface IAIService {
   generateChallenge(input: ProblemAnalysisInput): Promise<GeneratedChallengeOutput>;
   matchSolvers(
-    challenge: { structuredTitle: string; suggestedSkills: string[]; region: string },
-    solvers: Array<{ id: string; name: string; skills: string[]; region: string; bio?: string }>
+    challenge: {
+      structuredTitle: string;
+      suggestedSkills: string[];
+      region: string;
+      formattedObjective?: string;
+      problemDescription?: string;
+    },
+    solvers: Array<{
+      id: string;
+      name: string;
+      skills: string[];
+      region: string;
+      bio?: string;
+      occupation?: string;
+      experienceYears?: number;
+      ratingAvg?: number;
+      solvedCount?: number;
+    }>
   ): Promise<SolverMatchResult[]>;
   evaluateSolution(input: SolutionEvaluationInput): Promise<SolutionEvaluationOutput>;
 }
